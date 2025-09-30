@@ -1,7 +1,6 @@
 """
 EarthPulse AI - Real-Time Dashboard
 Interactive visualization of detection system
-Supports both simulated data and real hardware (ESP32-S3 + Geophone)
 """
 
 import sys
@@ -18,30 +17,20 @@ from collections import deque
 import time
 from scipy.fft import fft, fftfreq
 import argparse
-import threading
 
 # Import our components
 from synthetic_generator.seismic_signal_generator import SeismicSignalGenerator
 from synthetic_generator.jungle_environment_generator import JungleEnvironmentGenerator
 from edge_firmware_simulated.detection_system import ElephantDetectionSystem
-from hardware_interface.esp32_serial_reader import ESP32SerialReader
 
 
 class RealTimeDashboard:
     """Interactive real-time dashboard"""
     
-    def __init__(self, buffer_size: int = 1000, hardware_mode: bool = False, port: str = None):
-        """
-        Initialize dashboard
-        
-        Args:
-            buffer_size: Size of data buffers
-            hardware_mode: If True, read from ESP32 hardware instead of simulation
-            port: Serial port for ESP32 (e.g., 'COM5' or '/dev/ttyUSB0')
-        """
+    def __init__(self, buffer_size: int = 1000, use_hardware: bool = False, com_port: str = None):
+        """Initialize dashboard"""
         self.buffer_size = buffer_size
-        self.hardware_mode = hardware_mode
-        self.port = port
+        self.use_hardware = use_hardware
         
         # Data buffers
         self.time_buffer = deque(maxlen=buffer_size)
@@ -51,22 +40,42 @@ class RealTimeDashboard:
         # Detection history
         self.detection_history = []
         
-        # Initialize detection system
-        self.system = ElephantDetectionSystem(model_path="./models/lstm_model.h5")
-        
-        # Hardware or simulation components
-        if self.hardware_mode:
-            print(f"🔧 Initializing hardware mode on port {self.port}")
-            self.hardware_reader = ESP32SerialReader()
-            if not self.hardware_reader.connect(self.port):
-                raise RuntimeError(f"Failed to connect to ESP32 on {self.port}")
-            self.latest_hardware_signal = None
-            self.hardware_reader.start_reading(callback=self._hardware_callback)
-            print("✓ Hardware connected and reading")
+        # Initialize components based on mode
+        if use_hardware:
+            print("\n" + "="*70)
+            print("🔌 HARDWARE MODE - Connecting to Real IoT Device")
+            print("="*70)
+            
+            # Import hardware components
+            sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'hardware'))
+            from hardware_dashboard_bridge import get_hardware_bridge
+            from hardware_realistic_detector import HardwareRealisticDetector
+            
+            # Initialize hardware bridge
+            self.hardware = get_hardware_bridge(com_port)
+            self.hardware_port = self.hardware.receiver.ser.port
+            print(f"✓ Connected to: {self.hardware_port}")
+            print("✓ Hardware streaming started")
+            
+            # Use hardware-realistic detector
+            self.system = HardwareRealisticDetector(model_path="./models/hardware_realistic_model.h5")
+            print("="*70 + "\n")
+            
+            self.generator = None
+            self.jungle_generator = None
         else:
-            print("🎮 Initializing simulation mode")
+            print("\n" + "="*70)
+            print("🎮 SIMULATION MODE - Using Synthetic Data")
+            print("="*70 + "\n")
+            
+            # Initialize synthetic generators
             self.generator = SeismicSignalGenerator(sampling_rate=1000)
             self.jungle_generator = JungleEnvironmentGenerator(fs=1000)
+            self.hardware = None
+            self.hardware_port = None
+            
+            # Use old detection system for simulation
+            self.system = ElephantDetectionSystem(model_path="./models/lstm_model.h5")
         
         # Current state
         self.soil_moisture = 20.0
@@ -79,29 +88,14 @@ class RealTimeDashboard:
         self.app = dash.Dash(__name__, external_stylesheets=[dbc.themes.DARKLY])
         self._create_layout()
         self._setup_callbacks()
-    
-    def _hardware_callback(self, signal: np.ndarray):
-        """Callback for hardware data"""
-        self.latest_hardware_signal = signal
         
     def _create_layout(self):
         """Create dashboard layout"""
-        
-        # Title based on mode
-        if self.hardware_mode:
-            title = f"🐘 EarthPulse AI - Real-Time Detection Dashboard (Hardware Mode - {self.port})"
-            mode_badge = dbc.Badge("🔧 HARDWARE MODE", color="success", className="ms-2")
-        else:
-            title = "🐘 EarthPulse AI - Real-Time Detection Dashboard"
-            mode_badge = dbc.Badge("🎮 SIMULATION MODE", color="info", className="ms-2")
-        
         self.app.layout = dbc.Container([
             dbc.Row([
                 dbc.Col([
-                    html.Div([
-                        html.H1(title, className="text-center mb-2 mt-4", style={'display': 'inline-block'}),
-                        mode_badge
-                    ], className="text-center")
+                    html.H1("🐘 EarthPulse AI - Real-Time Detection Dashboard",
+                           className="text-center mb-4 mt-4")
                 ])
             ]),
             
@@ -112,36 +106,26 @@ class RealTimeDashboard:
                         dbc.CardBody([
                             html.H4("Control Panel", className="card-title"),
                             
-                            # Show scenario dropdown only in simulation mode
-                            html.Div([
-                                html.Label("Jungle Scenario (Real-World):"),
-                                dcc.Dropdown(
-                                    id='scenario-dropdown',
-                                    options=[
-                                        {'label': '🌳🐘 Jungle - Elephant Present (Day)', 'value': 'jungle_elephant_day'},
-                                        {'label': '🌙🐘 Jungle - Elephant Present (Night)', 'value': 'jungle_elephant_night'},
-                                        {'label': '☀️🐘 Jungle - Distant Elephant', 'value': 'jungle_elephant_far'},
-                                        {'label': '🌳 Active Jungle - No Elephant', 'value': 'jungle_no_elephant_active'},
-                                        {'label': '🌙 Quiet Night - No Elephant', 'value': 'jungle_no_elephant_quiet'},
-                                        {'label': '🐄 Cattle in Jungle (Challenging)', 'value': 'jungle_cattle'},
-                                        {'label': '🌧️ Rainy Jungle - No Elephant', 'value': 'jungle_rain'},
-                                        {'label': '--- Basic Signals (Testing) ---', 'value': 'separator', 'disabled': True},
-                                        {'label': '🐘 Pure Elephant (No Noise)', 'value': 'elephant_footfall'},
-                                        {'label': '👤 Human Footsteps', 'value': 'human_footsteps'},
-                                        {'label': '🐄 Cattle Movement', 'value': 'cattle_movement'},
-                                        {'label': '💨 Wind Vibration', 'value': 'wind_vibration'}
-                                    ],
-                                    value='jungle_elephant_day',
-                                    className="mb-3"
-                                ),
-                            ], style={'display': 'none' if self.hardware_mode else 'block'}),
-                            
-                            # Hardware info
-                            html.Div([
-                                html.Label("Hardware Status:"),
-                                html.P(f"✓ Connected to {self.port}", className="text-success"),
-                                html.P("Reading from ESP32-S3 + ADS1115 + Geophone", className="text-muted small")
-                            ], style={'display': 'block' if self.hardware_mode else 'none'}),
+                            html.Label("Jungle Scenario (Real-World):"),
+                            dcc.Dropdown(
+                                id='scenario-dropdown',
+                                options=[
+                                    {'label': '🌳🐘 Jungle - Elephant Present (Day)', 'value': 'jungle_elephant_day'},
+                                    {'label': '🌙🐘 Jungle - Elephant Present (Night)', 'value': 'jungle_elephant_night'},
+                                    {'label': '☀️🐘 Jungle - Distant Elephant', 'value': 'jungle_elephant_far'},
+                                    {'label': '🌳 Active Jungle - No Elephant', 'value': 'jungle_no_elephant_active'},
+                                    {'label': '🌙 Quiet Night - No Elephant', 'value': 'jungle_no_elephant_quiet'},
+                                    {'label': '🐄 Cattle in Jungle (Challenging)', 'value': 'jungle_cattle'},
+                                    {'label': '🌧️ Rainy Jungle - No Elephant', 'value': 'jungle_rain'},
+                                    {'label': '--- Basic Signals (Testing) ---', 'value': 'separator', 'disabled': True},
+                                    {'label': '🐘 Pure Elephant (No Noise)', 'value': 'elephant_footfall'},
+                                    {'label': '👤 Human Footsteps', 'value': 'human_footsteps'},
+                                    {'label': '🐄 Cattle Movement', 'value': 'cattle_movement'},
+                                    {'label': '💨 Wind Vibration', 'value': 'wind_vibration'}
+                                ],
+                                value='jungle_elephant_day',
+                                className="mb-3"
+                            ),
                             
                             html.Label("Soil Moisture (%):"),
                             dcc.Slider(
@@ -273,21 +257,22 @@ class RealTimeDashboard:
             
             # Generate and process signal if running
             if self.is_running:
-                # Get signal from hardware or simulation
-                if self.hardware_mode:
-                    # Use latest hardware signal
-                    if self.latest_hardware_signal is not None:
-                        signal_data = self.latest_hardware_signal
-                        self.latest_hardware_signal = None  # Clear it
-                    else:
-                        # No new data yet, skip this update
-                        return dash.no_update
+                if self.use_hardware:
+                    # Get real hardware signal
+                    signal_data = self.hardware.get_signal(1000)
+                    if signal_data is None or len(signal_data) == 0:
+                        signal_data = np.zeros(1000)
                 else:
-                    # Generate simulated signal
+                    # Generate synthetic signal
                     signal_data = self._generate_signal(self.current_scenario)
                 
                 # Process through detection system
-                result = self.system.process_signal(signal_data, self.soil_moisture)
+                if self.use_hardware:
+                    # Hardware detector only takes signal
+                    result = self.system.process_signal(signal_data)
+                else:
+                    # Simulation detector takes signal and soil moisture
+                    result = self.system.process_signal(signal_data, self.soil_moisture)
                 
                 # Update buffers
                 t = np.linspace(0, len(signal_data)/1000, len(signal_data))
@@ -450,12 +435,26 @@ class RealTimeDashboard:
         """Create statistics display"""
         stats = self.system.get_statistics()
         
-        return html.Div([
-            html.P(f"Total Predictions: {stats['total_predictions']}"),
-            html.P(f"Elephant Detections: {stats['confirmed_elephants']}"),
-            html.P(f"False Positives Filtered: {stats['false_positives_suppressed']}"),
-            html.P(f"Confirmation Rate: {stats.get('confirmation_rate', 0):.1%}")
-        ])
+        if self.use_hardware:
+            # Hardware mode: show realistic detection stats
+            detections = stats.get('detections_by_class', {})
+            return html.Div([
+                html.P(f"Total Predictions: {stats.get('total_predictions', 0)}"),
+                html.P(f"Background: {detections.get('background', 0)}"),
+                html.P(f"Table Taps: {detections.get('table_tap', 0)}"),
+                html.P(f"Floor Footsteps: {detections.get('floor_footstep', 0)}"),
+                html.P(f"Elephant Footfalls: {stats.get('elephant_detections', 0)}"),
+                html.P(f"Random Vibrations: {detections.get('random_vibration', 0)}"),
+                html.P(f"Background Ratio: {stats.get('background_ratio', 0):.1%}")
+            ])
+        else:
+            # Simulation mode: show confirmation stats
+            return html.Div([
+                html.P(f"Total Predictions: {stats['total_predictions']}"),
+                html.P(f"Elephant Detections: {stats['confirmed_elephants']}"),
+                html.P(f"False Positives Filtered: {stats['false_positives_suppressed']}"),
+                html.P(f"Confirmation Rate: {stats.get('confirmation_rate', 0):.1%}")
+            ])
     
     def _create_behavior(self, is_running: bool):
         """Create direction and behavior display"""
@@ -641,48 +640,44 @@ class RealTimeDashboard:
     def run(self, debug: bool = False, port: int = 8050):
         """Run the dashboard"""
         print("=" * 70)
-        mode = "Hardware" if self.hardware_mode else "Simulation"
-        print(f"EarthPulse AI - Real-Time Dashboard ({mode} Mode)")
+        print("🐘 EarthPulse AI - Real-Time Dashboard")
         print("=" * 70)
-        if self.hardware_mode:
-            print(f"✓ Connected to ESP32 on {self.port}")
-            print("✓ Reading real geophone data")
+        
+        if self.use_hardware:
+            print("\n⚡ Mode: HARDWARE - Real IoT Device")
+            print(f"📡 Serial Port: {self.hardware_port}")
+            print(f"🔬 Sampling: 1000 Hz (ESP32-S3 + ADS1115 + SM-24 Geophone)")
         else:
-            print("🎮 Using simulated jungle environment data")
-        print(f"\nStarting dashboard on http://localhost:{port}")
-        print("Press Ctrl+C to stop\n")
+            print("\n🎮 Mode: SIMULATION - Synthetic Data")
+            print(f"🔬 Sampling: 1000 Hz (Generated Signals)")
+        
+        print(f"\n🌐 Dashboard URL: http://localhost:{port}")
+        print("\n💡 Tap table to see signal response (Hardware mode)")
+        print("🐘 Waiting for elephant footfall patterns...")
+        print("\nPress Ctrl+C to stop\n")
+        print("=" * 70 + "\n")
         
         try:
             self.app.run(debug=debug, port=port, host='127.0.0.1')
-        finally:
-            if self.hardware_mode:
-                print("\nShutting down hardware connection...")
-                self.hardware_reader.stop_reading()
-                self.hardware_reader.disconnect()
-                print("✓ Hardware disconnected")
+        except KeyboardInterrupt:
+            print("\n\nStopping dashboard...")
+            if self.use_hardware:
+                self.hardware.stop_streaming()
+            print("✓ Dashboard stopped")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='EarthPulse AI Real-Time Dashboard')
-    parser.add_argument('--hardware', action='store_true',
-                       help='Use hardware mode (ESP32-S3 + Geophone) instead of simulation')
-    parser.add_argument('--port', type=str, default='COM5',
-                       help='Serial port for ESP32 (e.g., COM5, /dev/ttyUSB0)')
+    parser.add_argument('--hardware', action='store_true', 
+                       help='Use real hardware (ESP32+ADS1115+Geophone) instead of simulation')
+    parser.add_argument('--port', type=str, default=None,
+                       help='COM port for hardware (e.g., COM5). Auto-detects if not specified.')
+    parser.add_argument('--debug', action='store_true',
+                       help='Run dashboard in debug mode')
     parser.add_argument('--web-port', type=int, default=8050,
                        help='Web server port (default: 8050)')
-    parser.add_argument('--debug', action='store_true',
-                       help='Enable debug mode')
     
     args = parser.parse_args()
     
-    # Create dashboard
-    if args.hardware:
-        print("🔧 Initializing hardware mode...")
-        print(f"📡 Connecting to ESP32 on {args.port}...")
-        dashboard = RealTimeDashboard(hardware_mode=True, port=args.port)
-    else:
-        print("🎮 Initializing simulation mode...")
-        dashboard = RealTimeDashboard(hardware_mode=False)
-    
-    # Run dashboard
+    dashboard = RealTimeDashboard(use_hardware=args.hardware, com_port=args.port)
     dashboard.run(debug=args.debug, port=args.web_port)
